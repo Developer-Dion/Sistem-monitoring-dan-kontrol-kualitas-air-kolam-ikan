@@ -43,7 +43,10 @@ void urutkanInt(int arr[], int n);
 // --- Subsistem pH ---
 unsigned long hitungSisaKuotaDetik(unsigned long batasMs, unsigned long terpakaiMs);
 bool kuotaHabis(unsigned long terpakaiMs, unsigned long batasMs);
-float batasiDurasiKuota(float durasi, unsigned long terpakaiMs, unsigned long batasMs, bool &lockdown, const char* nama);
+float batasiDurasiKuota(float durasi, unsigned long terpakaiMs, unsigned long batasMs, bool &lockdown);
+void simpanMasaTenang(unsigned long jedaMs);
+void pulihkanMasaTenang();
+void sinkronkanMasaTenang();
 void hitungParameterPompa(float x, float &S, int &pwm, unsigned long &jedaMs, unsigned long &batasMs);
 void kalkulasiParameterDinamis();
 void handleSensorPH();
@@ -149,7 +152,7 @@ int tanggalTerakhir = 0;
 
 // Variabel Failsafe & Kalibrasi pH
 float VOLT_PH4  = 2.655;
-float VOLT_PH7  = 2.425;
+float VOLT_PH7  = 2.338;
 float VOLT_PH9  = 2.130;
 float offset_pH = 0.0;
 float phValue   = 7.0;
@@ -165,21 +168,17 @@ float kecepatanUpPct   = 50.0;             // Kecepatan pompa UP (%)
 float kecepatanDownPct = 50.0;             // Kecepatan pompa DOWN (%)
 int pwmUp   = 128;                         // Nilai PWM 8-bit (0 - 255)
 int pwmDown = 128;
-unsigned long jedaStabilisasiUp   = 3600000; // ms
-unsigned long jedaStabilisasiDown = 3600000; // ms
+unsigned long jedaStabilisasi = 3600000;   // ms, satu masa tenang bersama untuk pH UP & DOWN
 bool jedaManualOverride = false;           // true = /set_jeda menimpa hasil kalkulasi otomatis
 
 float volumeKolam = 1.5;
 float debitPompa = 100.0;
 bool ENABLE_DAILY_DOSING_LIMIT = true;
 
-// Kuota harian & status kunci dipisah untuk pH UP dan pH DOWN (satuan ms)
-unsigned long batasDosisHarianUp   = 600000;  // Default 10 menit, akan dihitung ulang
-unsigned long batasDosisHarianDown = 600000;
-unsigned long durasiDosisHariIniUp   = 0;
-unsigned long durasiDosisHariIniDown = 0;
-bool isLockdownUp   = false;
-bool isLockdownDown = false;
+// Kuota harian & status kunci DISATUKAN untuk pH UP + DOWN agar total cairan buffer tidak berlebih (satuan ms)
+unsigned long batasDosisHarian  = 600000;  // Default 10 menit, akan dihitung ulang
+unsigned long durasiDosisHariIni = 0;      // Total pemakaian pompa UP + DOWN hari ini
+bool isLockdown = false;
 
 // Buffer Median-Mean Filter pH
 int phSamples[40];
@@ -202,8 +201,10 @@ unsigned long pumpDuration = 0;
 const unsigned long MANUAL_FAILSAFE_MS = 30000;
 
 bool waitingStabilization = false;
-unsigned long jedaStabilisasiAktif = 3600000; // Jeda yang dipakai fase stabilisasi saat ini (UP/DOWN)
+unsigned long jedaStabilisasiAktif = 3600000; // Jeda yang dipakai fase stabilisasi saat ini
 unsigned long stabilizationStart = 0;
+bool masaTenangPerluSinkron = false;       // true = sisa masa tenang setelah restart menunggu jam NTP
+unsigned long masaTenangBerakhirEpoch = 0;  // waktu berakhir (epoch) dari NVS
 unsigned long lastFuzzyEvalTime = 0;
 
 // =====================================================
@@ -357,12 +358,9 @@ void setFishMode(FishMode mode) {
     currentMode = mode;
 
     // Reset kuota pemakaian harian pompa pH & status kuncian saat berganti mode
-    durasiDosisHariIniUp = 0;
-    durasiDosisHariIniDown = 0;
-    isLockdownUp = false;
-    isLockdownDown = false;
-    preferences.putUInt("dosis_up", 0);
-    preferences.putUInt("dosis_down", 0);
+    durasiDosisHariIni = 0;
+    isLockdown = false;
+    preferences.putUInt("dosis_total", 0);
 
     matikanSemuaPompa();
     matikanPompaFiltrasi();
@@ -432,14 +430,11 @@ void cekPergantianHari() {
     int hariIni = timeinfo.tm_mday;
     if (hariIni != tanggalTerakhir && tanggalTerakhir != 0) {
         tanggalTerakhir = hariIni;
-        durasiDosisHariIniUp = 0;
-        durasiDosisHariIniDown = 0;
-        isLockdownUp = false;
-        isLockdownDown = false;
+        durasiDosisHariIni = 0;
+        isLockdown = false;
         
         preferences.putInt("tgl_akhir", tanggalTerakhir);
-        preferences.putUInt("dosis_up", durasiDosisHariIniUp);
-        preferences.putUInt("dosis_down", durasiDosisHariIniDown);
+        preferences.putUInt("dosis_total", durasiDosisHariIni);
         
         sendTelegram("📅 HARI BERGANTI\n✅ Kuota dosing pH UP & DOWN telah di-reset.");
     } else if (tanggalTerakhir == 0) {
@@ -470,14 +465,14 @@ bool kuotaHabis(unsigned long terpakaiMs, unsigned long batasMs) {
 }
 
 /**
- * @brief Membatasi durasi dosis sesuai sisa kuota harian satu pompa (UP atau DOWN).
- * Bila kuota habis: durasi jadi 0 dan, sekali saja, kirim notifikasi lalu kunci pompa hingga besok.
+ * @brief Membatasi durasi dosis sesuai sisa kuota harian bersama (pH UP + DOWN).
+ * Bila kuota habis: durasi jadi 0 dan, sekali saja, kirim notifikasi lalu kunci kedua pompa hingga besok.
  */
-float batasiDurasiKuota(float durasi, unsigned long terpakaiMs, unsigned long batasMs, bool &lockdown, const char* nama) {
+float batasiDurasiKuota(float durasi, unsigned long terpakaiMs, unsigned long batasMs, bool &lockdown) {
     if (kuotaHabis(terpakaiMs, batasMs)) {
         if (!lockdown && durasi > 0.0) {
             char msg[180];
-            snprintf(msg, sizeof(msg), "🚨 BATAS DOSIS pH %s HARI INI TERCAPAI\nLimit: %lu detik.\nPompa pH %s dikunci hingga besok untuk mencegah ikan stress.", nama, (batasMs / 1000), nama);
+            snprintf(msg, sizeof(msg), "🚨 BATAS DOSIS pH HARI INI TERCAPAI\nLimit: %lu detik (UP + DOWN).\nPompa pH UP & DOWN dikunci hingga besok untuk mencegah ikan stress.", (batasMs / 1000));
             sendTelegram(msg);
             lockdown = true;
         }
@@ -523,24 +518,23 @@ void hitungParameterPompa(float x, float &S, int &pwm, unsigned long &jedaMs, un
  * Dipanggil saat boot dan saat ada perubahan parameter via Telegram.
  */
 void kalkulasiParameterDinamis() {
-    unsigned long jedaUpBaru = jedaStabilisasiUp;
-    unsigned long jedaDownBaru = jedaStabilisasiDown;
+    unsigned long jedaUp, jedaDown, batasUp, batasDown;
 
-    hitungParameterPompa(bufferUpML, kecepatanUpPct, pwmUp, jedaUpBaru, batasDosisHarianUp);
-    hitungParameterPompa(bufferDownML, kecepatanDownPct, pwmDown, jedaDownBaru, batasDosisHarianDown);
+    hitungParameterPompa(bufferUpML, kecepatanUpPct, pwmUp, jedaUp, batasUp);
+    hitungParameterPompa(bufferDownML, kecepatanDownPct, pwmDown, jedaDown, batasDown);
+
+    // Masa tenang & kuota harian disatukan: ambil yang paling aman (masa tenang terlama, kuota terkecil)
+    batasDosisHarian = (batasUp < batasDown) ? batasUp : batasDown;
 
     // Override manual (/set_jeda) dipertahankan sampai /set_buffer atau /set_pompa dipanggil
     if (!jedaManualOverride) {
-        jedaStabilisasiUp = jedaUpBaru;
-        jedaStabilisasiDown = jedaDownBaru;
+        jedaStabilisasi = (jedaUp > jedaDown) ? jedaUp : jedaDown;
     }
 
     if (!ENABLE_DAILY_DOSING_LIMIT) {
-        isLockdownUp = false;
-        isLockdownDown = false;
-    } else {
-        if (!kuotaHabis(durasiDosisHariIniUp, batasDosisHarianUp))     isLockdownUp = false;
-        if (!kuotaHabis(durasiDosisHariIniDown, batasDosisHarianDown)) isLockdownDown = false;
+        isLockdown = false;
+    } else if (!kuotaHabis(durasiDosisHariIni, batasDosisHarian)) {
+        isLockdown = false;
     }
 }
 
@@ -685,10 +679,10 @@ void prosesFuzzyPH(float ph) {
   if (penyebutDOWN > 0) durasiDOWN = ((miuSangatBasa * zSangatBasa) + (miuBasa * zBasa) + 
   (miuSedikitBasa * zSedikitBasa) + (miuIdeal * zIdeal)) / penyebutDOWN;
 
-  // Potong durasi (floor) jika melebihi sisa kuota harian masing-masing pompa
+  // Potong durasi (floor) jika melebihi sisa kuota harian bersama (UP + DOWN)
   if (ENABLE_DAILY_DOSING_LIMIT) {
-    durasiUP   = batasiDurasiKuota(durasiUP,   durasiDosisHariIniUp,   batasDosisHarianUp,   isLockdownUp,   "UP");
-    durasiDOWN = batasiDurasiKuota(durasiDOWN, durasiDosisHariIniDown, batasDosisHarianDown, isLockdownDown, "DOWN");
+    durasiUP   = batasiDurasiKuota(durasiUP,   durasiDosisHariIni, batasDosisHarian, isLockdown);
+    durasiDOWN = batasiDurasiKuota(durasiDOWN, durasiDosisHariIni, batasDosisHarian, isLockdown);
   }
 
   // Eksekusi hardware
@@ -725,15 +719,10 @@ void aktifkanPompa(int pinPwm, float durasiDetik) {
     pumpDuration = durasiDetik * 1000;
     pumpStartTime = millis();
 
-    // Catat pemakaian dosis harian ke NVS untuk keamanan biologi (terpisah UP / DOWN)
+    // Catat pemakaian dosis harian (UP + DOWN digabung) ke NVS untuk keamanan biologi
     if (autoMode) {
-        if (pinPwm == PWM_PH_UP) {
-            durasiDosisHariIniUp += pumpDuration;
-            preferences.putUInt("dosis_up", durasiDosisHariIniUp);
-        } else {
-            durasiDosisHariIniDown += pumpDuration;
-            preferences.putUInt("dosis_down", durasiDosisHariIniDown);
-        }
+        durasiDosisHariIni += pumpDuration;
+        preferences.putUInt("dosis_total", durasiDosisHariIni);
     }
 
     if (pinPwm == PWM_PH_UP) {
@@ -746,8 +735,51 @@ void aktifkanPompa(int pinPwm, float durasiDetik) {
 }
 
 /**
+ * @brief Menyimpan masa tenang yang sedang berjalan ke NVS agar tidak hilang saat alat restart / upload ulang.
+ * Disimpan sebagai waktu berakhir (epoch NTP). Bila jam belum tersinkron disimpan penanda 1 (waktu berakhir tidak diketahui).
+ */
+void simpanMasaTenang(unsigned long jedaMs) {
+    time_t now = time(nullptr);
+    preferences.putUInt("tenang_total", (unsigned int)jedaMs);
+    preferences.putUInt("tenang_akhir", (now >= 1700000000) ? (unsigned int)now + (unsigned int)(jedaMs / 1000) : 1);
+}
+
+/**
+ * @brief Memulihkan masa tenang yang masih berjalan saat alat mati (dipanggil sekali di setup).
+ * Sementara jam NTP belum tersedia, masa tenang dihitung penuh dari boot (lebih aman, tidak pernah lebih pendek).
+ */
+void pulihkanMasaTenang() {
+    unsigned int akhir = preferences.getUInt("tenang_akhir", 0);
+    if (akhir == 0) return;   // tidak ada masa tenang yang berjalan saat alat mati
+    waitingStabilization = true;
+    jedaStabilisasiAktif = preferences.getUInt("tenang_total", (unsigned int)jedaStabilisasi);
+    stabilizationStart = millis();
+    masaTenangBerakhirEpoch = akhir;
+    masaTenangPerluSinkron = (akhir >= 1700000000);
+}
+
+/**
+ * @brief Setelah jam NTP tersedia, koreksi sisa masa tenang hasil pemulihan sesuai waktu berakhir yang tersimpan.
+ */
+void sinkronkanMasaTenang() {
+    if (!masaTenangPerluSinkron) return;
+    time_t now = time(nullptr);
+    if (now < 1700000000) return;   // jam belum tersinkron
+    masaTenangPerluSinkron = false;
+    long sisaDetik = (long)masaTenangBerakhirEpoch - (long)now;
+    if (sisaDetik <= 0) {
+        waitingStabilization = false;                // sudah lewat saat alat mati: akhiri tanpa notifikasi
+        preferences.putUInt("tenang_akhir", 0);
+    } else {
+        unsigned long sisaMs = (unsigned long)sisaDetik * 1000UL;
+        if (sisaMs > jedaStabilisasiAktif) sisaMs = jedaStabilisasiAktif;
+        stabilizationStart = millis() - (jedaStabilisasiAktif - sisaMs);
+    }
+}
+
+/**
  * @brief Mematikan satu pompa pH (UP atau DOWN) jika durasinya sudah tercapai.
- * Pada mode AUTO, langsung memulai masa stabilisasi dengan jeda milik pompa tersebut.
+ * Pada mode AUTO, langsung memulai masa stabilisasi bersama (UP & DOWN).
  */
 void matikanPompaSelesai(bool &aktif, int pinPwm, unsigned long jedaMs, const char* nama, unsigned long sekarang) {
     if (!aktif || sekarang - pumpStartTime < pumpDuration) return;
@@ -757,8 +789,14 @@ void matikanPompaSelesai(bool &aktif, int pinPwm, unsigned long jedaMs, const ch
         waitingStabilization = true;
         stabilizationStart = sekarang;
         jedaStabilisasiAktif = jedaMs;
+        simpanMasaTenang(jedaMs);
         char msg[100];
         snprintf(msg, sizeof(msg), "✅ Pompa pH %s OFF\n⏳ Stabilisasi %lu Menit berjalan.", nama, (jedaMs / 60000));
+        sendTelegram(msg);
+    } else {
+        // Mode manual: tidak ada stabilisasi, cukup beri tahu bahwa pompa sudah selesai
+        char msg[60];
+        snprintf(msg, sizeof(msg), "✅ Pompa pH %s selesai (Manual)", nama);
         sendTelegram(msg);
     }
 }
@@ -769,8 +807,8 @@ void matikanPompaSelesai(bool &aktif, int pinPwm, unsigned long jedaMs, const ch
  */
 void eksekusiPompa() {
     unsigned long sekarang = millis();
-    matikanPompaSelesai(pumpUpActive,   PWM_PH_UP,   jedaStabilisasiUp,   "UP",   sekarang);
-    matikanPompaSelesai(pumpDownActive, PWM_PH_DOWN, jedaStabilisasiDown, "DOWN", sekarang);
+    matikanPompaSelesai(pumpUpActive,   PWM_PH_UP,   jedaStabilisasi, "UP",   sekarang);
+    matikanPompaSelesai(pumpDownActive, PWM_PH_DOWN, jedaStabilisasi, "DOWN", sekarang);
 }
 
 // =====================================================
@@ -790,17 +828,17 @@ float mapFloat(float x, float in_min, float in_max, float out_min, float out_max
 float voltageToNTU(float v) {
   float ntu;
   // Mapping voltage ke NTU (0-1000 NTU range)
-  if (v <= 1.0) {
-    ntu = mapFloat(v, 0.0, 1.0, 1000.0, 500.0);
+  if (v <= 0.6) {
+    ntu = mapFloat(v, 0.0, 0.6, 1000.0, 500.0);
+  }
+  else if (v > 0.6 && v <= 1.0) {
+    ntu = mapFloat(v, 0.6, 1.0, 500.0, 100.0);
   }
   else if (v > 1.0 && v <= 1.4) {
-    ntu = mapFloat(v, 1.0, 1.4, 500.0, 100.0);
+    ntu = mapFloat(v, 1.0, 1.4, 100.0, 50.0);
   }
-  else if (v > 1.4 && v <= 1.6) {
-    ntu = mapFloat(v, 1.4, 1.6, 100.0, 50.0);
-  }
-  else if (v > 1.6 && v <= 1.8) {
-    ntu = mapFloat(v, 1.6, 1.8, 50.0, 10.0);
+  else if (v > 1.4 && v <= 1.8) {
+    ntu = mapFloat(v, 1.4, 1.8, 50.0, 10.0);
   }
   else if (v > 1.8 && v <= 2.0) {
     ntu = mapFloat(v, 1.8, 2.0, 10.0, 1.0);
@@ -811,7 +849,7 @@ float voltageToNTU(float v) {
   else {
     ntu = 0.0;
   }
-  
+
   
   if (ntu > 1000.0) ntu = 1000.0;
   if (ntu < 0.0) ntu = 0.0;
@@ -1197,19 +1235,17 @@ void handleTelegramBot() {
                             preferences.putFloat("buf_down", bufferDownML);
                             jedaManualOverride = false; // Kembali ke masa tenang otomatis
                             kalkulasiParameterDinamis();
-                            char msg[420];
+                            char msg[220];
                             snprintf(msg, sizeof(msg),
                                 "✅ Kalibrasi Buffer Disimpan\n\n"
-                                "🔼 pH UP (%.1f mL)\n"
-                                "• Kecepatan: %.0f%%\n"
-                                "• Masa tenang: %lu menit\n"
-                                "• Kuota harian: %lu detik\n\n"
-                                "🔽 pH DOWN (%.1f mL)\n"
-                                "• Kecepatan: %.0f%%\n"
-                                "• Masa tenang: %lu menit\n"
-                                "• Kuota harian: %lu detik",
-                                bufferUpML, kecepatanUpPct, (jedaStabilisasiUp / 60000), (batasDosisHarianUp / 1000),
-                                bufferDownML, kecepatanDownPct, (jedaStabilisasiDown / 60000), (batasDosisHarianDown / 1000));
+                                "🔼 pH UP: %.1f mL\n"
+                                "🔽 pH DOWN: %.1f mL\n"
+                                "⚡ Kecepatan UP: %.0f%%\n"
+                                "⚡ Kecepatan DOWN: %.0f%%\n"
+                                "⏳ Masa tenang: %lu menit\n"
+                                "⏱️ Kuota harian: %lu detik",
+                                bufferUpML, bufferDownML, kecepatanUpPct, kecepatanDownPct,
+                                (jedaStabilisasi / 60000), (batasDosisHarian / 1000));
                             sendTelegram(msg);
                         } else {
                             sendTelegram("❌ Format: /set_buffer [up_mL] [down_mL]\nKeduanya harus angka > 0. Contoh: /set_buffer 5 5");
@@ -1254,8 +1290,7 @@ void handleTelegramBot() {
                         int j = jStr.toInt();
                         if (j > 0) {
                             // Override manual sementara (tidak disimpan ke NVS)
-                            jedaStabilisasiUp = (unsigned long)j * 60000;
-                            jedaStabilisasiDown = (unsigned long)j * 60000;
+                            jedaStabilisasi = (unsigned long)j * 60000;
                             jedaManualOverride = true;
                             char msg[160];
                             snprintf(msg, sizeof(msg), "✅ Waktu stabilisasi (UP & DOWN) diatur manual ke: %d Menit.\nBerlaku sampai /set_buffer atau /set_pompa dipanggil.", j);
@@ -1298,9 +1333,15 @@ void handleTelegramBot() {
                         statusMsg += "⚙️ Sistem: " + String(safeModeActive ? "TERKUNCI SEMENTARA 🚨" : (autoMode ? "OTOMATIS ✅" : "MANUAL ⚙️")) + "\n";
                         statusMsg += "🧪 Buffer UP: " + String(bufferUpML, 1) + " mL | DOWN: " + String(bufferDownML, 1) + " mL\n";
                         statusMsg += "⚡ Kecepatan PWM: UP " + String(kecepatanUpPct, 0) + "% | DOWN " + String(kecepatanDownPct, 0) + "%\n";
-                        statusMsg += "⏳ Masa Tenang: UP " + String(jedaStabilisasiUp / 60000) + " | DOWN " + String(jedaStabilisasiDown / 60000) + " mnt" + String(jedaManualOverride ? " (manual)" : "") + "\n";
-                        statusMsg += "⏱️ Sisa Kuota Harian: UP " + String(hitungSisaKuotaDetik(batasDosisHarianUp, durasiDosisHariIniUp)) + " | DOWN " + String(hitungSisaKuotaDetik(batasDosisHarianDown, durasiDosisHariIniDown)) + " detik\n";
-                        statusMsg += "🔒 Batas Aman Ikan: UP " + String(isLockdownUp ? "DIKUNCI 🛑" : "AMAN ✅") + " | DOWN " + String(isLockdownDown ? "DIKUNCI 🛑" : "AMAN ✅") + "\n";
+                        // Masa tenang: sisa / total (menit). Sisa 0 berarti tidak sedang menunggu
+                        unsigned long totalTenangMnt = (waitingStabilization ? jedaStabilisasiAktif : jedaStabilisasi) / 60000;
+                        unsigned long sisaTenangMnt = 0;
+                        if (waitingStabilization && millis() - stabilizationStart < jedaStabilisasiAktif) {
+                            sisaTenangMnt = (jedaStabilisasiAktif - (millis() - stabilizationStart) + 59999UL) / 60000UL;
+                        }
+                        statusMsg += "⏳ Masa Tenang: " + String(sisaTenangMnt) + " / " + String(totalTenangMnt) + " menit" + String(jedaManualOverride ? " (manual)" : "") + "\n";
+                        statusMsg += "⏱️ Sisa Kuota Harian: " + String(hitungSisaKuotaDetik(batasDosisHarian, durasiDosisHariIni)) + " / " + String(batasDosisHarian / 1000) + " detik\n";
+                        statusMsg += "🔒 Batas Aman Ikan: " + String(isLockdown ? "HABIS (DIKUNCI) 🛑" : "AMAN ✅") + "\n";
                         statusMsg += "🔧 Offset pH: " + String(offset_pH, 2);
                         sendTelegram(statusMsg.c_str());
                     }
@@ -1510,22 +1551,23 @@ void setup() {
     bufferDownML = preferences.getFloat("buf_down", 5.0);
 
     // [FIX #1] Baca riwayat dosis dari NVS SEBELUM setFishMode(), karena setFishMode()
-    // menulis dosis_up/dosis_down = 0 ke NVS sehingga pembacaan sesudahnya selalu 0.
-    unsigned long dosisUpTersimpan   = preferences.getUInt("dosis_up", 0);
-    unsigned long dosisDownTersimpan = preferences.getUInt("dosis_down", 0);
+    // menulis dosis_total = 0 ke NVS sehingga pembacaan sesudahnya selalu 0.
+    // Bila dosis_total belum ada (kode versi lama), pakai jumlah dosis_up + dosis_down lama.
+    unsigned long dosisTersimpan = preferences.getUInt("dosis_total", preferences.getUInt("dosis_up", 0) + preferences.getUInt("dosis_down", 0));
 
     int savedMode = preferences.getInt("mode_ikan", 0); 
     setFishMode((FishMode)savedMode);
 
     // Pulihkan riwayat dosis hari ini SETELAH setFishMode() agar tidak ter-reset saat reboot
     tanggalTerakhir = preferences.getInt("tgl_akhir", 0);
-    durasiDosisHariIniUp = dosisUpTersimpan;     // [FIX #1] pakai nilai yang dibaca sebelum setFishMode()
-    durasiDosisHariIniDown = dosisDownTersimpan;
-    preferences.putUInt("dosis_up", durasiDosisHariIniUp);
-    preferences.putUInt("dosis_down", durasiDosisHariIniDown);
+    durasiDosisHariIni = dosisTersimpan;         // [FIX #1] pakai nilai yang dibaca sebelum setFishMode()
+    preferences.putUInt("dosis_total", durasiDosisHariIni);
 
     // Hitung ulang semua batasan, PWM, dan masa tenang
     kalkulasiParameterDinamis();
+
+    // Lanjutkan masa tenang yang masih berjalan saat alat mati/di-upload ulang
+    pulihkanMasaTenang();
 
     // Mencegah relay menyala liar saat booting dengan default LOW
     digitalWrite(RELAY_WATER, LOW);    pinMode(RELAY_WATER, OUTPUT);
@@ -1597,6 +1639,7 @@ void setup() {
 
 void loop() {
     cekPergantianHari();
+    sinkronkanMasaTenang();
 
     // Cek apakah masa grace 1 menit sudah selesai
     if (inSensorGrace && (millis() - sensorGraceStart >= SENSOR_GRACE_MS)) {
@@ -1681,6 +1724,7 @@ void loop() {
                 if (waitingStabilization) {
                     if (millis() - stabilizationStart >= jedaStabilisasiAktif) {
                         waitingStabilization = false;
+                        preferences.putUInt("tenang_akhir", 0);   // masa tenang selesai, hapus dari NVS
                         sendTelegram("✅ Stabilisasi pH selesai.");
                     }
                 }
