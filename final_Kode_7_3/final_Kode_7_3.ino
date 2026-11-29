@@ -845,7 +845,7 @@ float voltageToNTU(float v) {
   }
   else if (v > 2.0 && v <= 3.3) {
     ntu = mapFloat(v, 2.0, 3.3, 1.0, 0.0);
-  }
+  }   
   else {
     ntu = 0.0;
   }
