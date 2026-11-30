@@ -157,6 +157,7 @@ float VOLT_PH9  = 2.130;
 float offset_pH = 0.0;
 float phValue   = 7.0;
 
+float phSebelumAnomali = 7.0;   // pH valid terakhir sebelum safe mode (acuan pemulihan)
 float lastPhValue = 7.0;
 int phFailCount = 0;
 bool isPhInitialized = false;
@@ -235,7 +236,7 @@ const unsigned long JEDA_TURB_MS = 60000; // Lama jeda data diabaikan: 1 menit
 bool turbRecoveryNotified = false;
 
 int turbConfirmCount = 0;              // Penghitung siklus berturut-turut dengan durasi > 0
-const int TURB_CONFIRM_THRESHOLD = 10; // Butuh 10 siklus sebelum menyalakan pompa
+const int TURB_CONFIRM_THRESHOLD = 20; // Butuh 20 siklus (±30 detik) sebelum menyalakan pompa
 
 // Untuk membatasi notifikasi lonjakan (1 pesan per 5 menit)
 unsigned long lastSpikeNotif = 0;
@@ -357,11 +358,6 @@ void setFishMode(FishMode mode) {
     }
     currentMode = mode;
 
-    // Reset kuota pemakaian harian pompa pH & status kuncian saat berganti mode
-    durasiDosisHariIni = 0;
-    isLockdown = false;
-    preferences.putUInt("dosis_total", 0);
-
     matikanSemuaPompa();
     matikanPompaFiltrasi();
     solenoidOFF();
@@ -427,7 +423,15 @@ void cekPergantianHari() {
     struct tm timeinfo;
     localtime_r(&now, &timeinfo);
 
-    int hariIni = timeinfo.tm_mday;
+    // Penanda hari unik: tahun*1000 + hari ke-n dalam tahun (sebelumnya hanya tanggal 1-31,
+    // sehingga alat yang mati sebulan lalu menyala di tanggal sama tidak ter-reset)
+    int hariIni = timeinfo.tm_year * 1000 + timeinfo.tm_yday;
+    if (tanggalTerakhir > 0 && tanggalTerakhir < 1000) {   // format lama (tanggal 1-31) dari kode versi lama
+        if (tanggalTerakhir == timeinfo.tm_mday) {
+            tanggalTerakhir = hariIni;                      // hari yang sama: ganti format tanpa reset kuota
+            preferences.putInt("tgl_akhir", tanggalTerakhir);
+        }
+    }
     if (hariIni != tanggalTerakhir && tanggalTerakhir != 0) {
         tanggalTerakhir = hariIni;
         durasiDosisHariIni = 0;
@@ -494,8 +498,8 @@ float batasiDurasiKuota(float durasi, unsigned long terpakaiMs, unsigned long ba
 void hitungParameterPompa(float x, float &S, int &pwm, unsigned long &jedaMs, unsigned long &batasMs) {
     // 1. Kecepatan pompa & PWM
     S = (x / 10.0) * 100.0;
-    if (x > 10.0) S = 100.0;
-    if (x < 2.0)  S = 30.0;
+    if (S < 30.0)  S = 30.0;    // Batas bawah 30% berlaku untuk semua nilai buffer
+    if (S > 100.0) S = 100.0;
     pwm = (int)((S / 100.0) * 255.0);
 
     // 2. Masa tenang otomatis
@@ -574,17 +578,25 @@ void handleSensorPH() {
                 float faktorNernst = (suhuAktual + 273.15) / (suhuKalibrasi + 273.15); // Konversi ke Kelvin
                 
                 // Kalkulasi regresi linier berdasarkan kalibrasi 3 titik
+                float phHitung;
                 if (volt > VOLT_PH7) {
                     float slopeAsam = (4.01 - 6.86) / (VOLT_PH4 - VOLT_PH7);
-                    phValue = 6.86 + ((slopeAsam / faktorNernst) * (volt - VOLT_PH7));
+                    phHitung = 6.86 + ((slopeAsam / faktorNernst) * (volt - VOLT_PH7));
                 } else {
                     float slopeBasa = (9.18 - 6.86) / (VOLT_PH9 - VOLT_PH7);
-                    phValue = 6.86 + ((slopeBasa / faktorNernst) * (volt - VOLT_PH7));
+                    phHitung = 6.86 + ((slopeBasa / faktorNernst) * (volt - VOLT_PH7));
                 }
 
-                phValue += offset_pH;
-                if (phValue < 0.0) phValue = 0.0;
-                if (phValue > 14.0) phValue = 14.0;
+                phHitung += offset_pH;
+
+                // pH di batas fisik (<=0 atau >=14) berarti sensor/rangkaian bermasalah: buang data,
+                // jangan dipakai untuk dosis dan jangan menimpa nilai pH terakhir yang valid
+                if (phHitung <= 0.0 || phHitung >= 14.0) {
+                    isPhDataReady = false;
+                    sampleIndex = 0;
+                    return;
+                }
+                phValue = phHitung;
                 
                 // Deteksi anomali data (Safe-Mode)
                 if (isPhInitialized) {
@@ -604,9 +616,11 @@ void handleSensorPH() {
                                 autoMode = false;
                                 safeModeStartTime = millis();
                                 recoverySuccessCount = 0;
+                                phSebelumAnomali = lastPhValue;   // nilai valid terakhir sebelum lonjakan
                                 matikanSemuaPompa(); // Force shutdown hardware
                                 sendTelegram("🚨 KRITIS: LONJAKAN pH TERDETEKSI!\nSemua pompa dimatikan otomatis demi keamanan.\n"
-                                "⏳ Menunggu 5 menit untuk memastikan ini bukan error sensor.");
+                                "⏳ Menunggu 5 menit untuk memastikan ini bukan error sensor.\n"
+                                "Jika pH memang berubah sungguhan, periksa dulu lalu kirim /auto_on.");
                             }
                         } else {
                             isPhDataReady = false;
@@ -616,7 +630,10 @@ void handleSensorPH() {
                     } else {
                         phFailCount = 0;
                         if (safeModeActive) {
-                            if (millis() - safeModeStartTime >= SAFE_MODE_COOLDOWN_MS) {
+                            // Pulih otomatis hanya bila pH kembali dekat nilai sebelum lonjakan,
+                            // bukan sekadar stabil di nilai anomali (sensor rusak permanen)
+                            bool kembaliNormal = fabs(phValue - phSebelumAnomali) <= 1.5;
+                            if (millis() - safeModeStartTime >= SAFE_MODE_COOLDOWN_MS && kembaliNormal) {
                                 recoverySuccessCount++;
                                 if (recoverySuccessCount >= 3) { // Syarat pemulihan stabilitas
                                     safeModeActive = false;
@@ -719,11 +736,9 @@ void aktifkanPompa(int pinPwm, float durasiDetik) {
     pumpDuration = durasiDetik * 1000;
     pumpStartTime = millis();
 
-    // Catat pemakaian dosis harian (UP + DOWN digabung) ke NVS untuk keamanan biologi
-    if (autoMode) {
-        durasiDosisHariIni += pumpDuration;
-        preferences.putUInt("dosis_total", durasiDosisHariIni);
-    }
+    // Catat pemakaian dosis harian (UP + DOWN digabung, termasuk dosis manual) ke NVS untuk keamanan biologi
+    durasiDosisHariIni += pumpDuration;
+    preferences.putUInt("dosis_total", durasiDosisHariIni);
 
     if (pinPwm == PWM_PH_UP) {
         analogWrite(PWM_PH_UP, pwmUp);
@@ -893,6 +908,14 @@ void handleSensorTurbidity() {
             lastRawADC_Turb = medianADC;
             int avgADC = medianADC;   // nilai yang dipakai untuk konversi
 
+            // Sensor tidak terbaca (kabel lepas/korslet): buang data & batalkan konfirmasi pompa
+            if (medianADC < 100) {
+                turbConfirmCount = 0;
+                isTurbDataReady = false;
+                turbSampleIndex = 0;
+                return;
+            }
+
             // --- Hitung NTU dengan offset ---
             float ntuBaru = convertToNTU(avgADC);
             static float lastNtuMentah = 0.0;
@@ -918,8 +941,9 @@ void handleSensorTurbidity() {
             if (currentMode == MODE_MUJAIR && turbDataValid && lastValidNTU > 0.1) {
                 float selisih = fabs(ntuMentah - lastValidNTU);
                 float persen = (selisih / lastValidNTU) * 100.0;
-                // Aktifkan spike jika selisih > 100 NTU ATAU persentase > 60%
-                if (selisih > 100.0 || persen > 60.0) {
+                // Spike jika selisih > 100 NTU, ATAU persentase > 60% yang disertai selisih absolut > 25 NTU
+                // (di area jernih selisih kecil terlihat besar dalam persen, jadi tidak boleh dianggap lonjakan)
+                if (selisih > 100.0 || (selisih > 25.0 && persen > 60.0)) {
                     isSpike = true;
                 }
             }
@@ -927,6 +951,7 @@ void handleSensorTurbidity() {
             if (isSpike) {
                 // Tandai data tidak valid dan mulai jeda 1 menit
                 turbDataValid = false;
+                turbConfirmCount = 0;           // lonjakan membatalkan hitungan konfirmasi pompa
                 turbJedaStart = millis();
                 turbRecoveryNotified = false;   // reset agar notif recovery bisa muncul nanti
                 // Kirim notifikasi (dengan cooldown 5 menit) – hanya jika mode Mujair
@@ -1550,17 +1575,13 @@ void setup() {
     bufferUpML = preferences.getFloat("buf_up", 5.0);
     bufferDownML = preferences.getFloat("buf_down", 5.0);
 
-    // [FIX #1] Baca riwayat dosis dari NVS SEBELUM setFishMode(), karena setFishMode()
-    // menulis dosis_total = 0 ke NVS sehingga pembacaan sesudahnya selalu 0.
-    // Bila dosis_total belum ada (kode versi lama), pakai jumlah dosis_up + dosis_down lama.
-    unsigned long dosisTersimpan = preferences.getUInt("dosis_total", preferences.getUInt("dosis_up", 0) + preferences.getUInt("dosis_down", 0));
-
     int savedMode = preferences.getInt("mode_ikan", 0); 
     setFishMode((FishMode)savedMode);
 
-    // Pulihkan riwayat dosis hari ini SETELAH setFishMode() agar tidak ter-reset saat reboot
+    // Pulihkan riwayat dosis hari ini (UP + DOWN). Bila dosis_total belum ada (kode versi lama),
+    // pakai jumlah dosis_up + dosis_down lama. Ganti mode TIDAK mereset kuota harian.
     tanggalTerakhir = preferences.getInt("tgl_akhir", 0);
-    durasiDosisHariIni = dosisTersimpan;         // [FIX #1] pakai nilai yang dibaca sebelum setFishMode()
+    durasiDosisHariIni = preferences.getUInt("dosis_total", preferences.getUInt("dosis_up", 0) + preferences.getUInt("dosis_down", 0));
     preferences.putUInt("dosis_total", durasiDosisHariIni);
 
     // Hitung ulang semua batasan, PWM, dan masa tenang
