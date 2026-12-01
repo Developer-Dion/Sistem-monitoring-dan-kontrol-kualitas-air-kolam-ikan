@@ -106,8 +106,8 @@ QueueHandle_t antreanTelegram = NULL; // Buffer untuk mencegah bentrokan akses j
 #define SUHU_PIN      4
 
 #define PH_PIN        6
-#define PWM_PH_UP     8   // ENA L298N (pH UP)   - IN1/IN2 di-jumper permanen 1 arah
-#define PWM_PH_DOWN   7   // ENB L298N (pH DOWN) - IN3/IN4 di-jumper permanen 1 arah
+#define PWM_PH_UP     8   
+#define PWM_PH_DOWN   7   
 
 #define WATER_SENSOR  9
 #define RELAY_WATER   10
@@ -419,16 +419,16 @@ void cekPergantianHari() {
     // [FIX #2] getLocalTime() memblokir hingga 5 detik jika jam belum sinkron.
     // Diganti pengecekan non-blocking agar loop() Core 1 tidak tertahan.
     time_t now = time(nullptr);
-    if (now < 1700000000) return;   // Jam belum tersinkron NTP (masih epoch 1970)
+    if (now < 1700000000) return;  
     struct tm timeinfo;
     localtime_r(&now, &timeinfo);
 
     // Penanda hari unik: tahun*1000 + hari ke-n dalam tahun (sebelumnya hanya tanggal 1-31,
     // sehingga alat yang mati sebulan lalu menyala di tanggal sama tidak ter-reset)
     int hariIni = timeinfo.tm_year * 1000 + timeinfo.tm_yday;
-    if (tanggalTerakhir > 0 && tanggalTerakhir < 1000) {   // format lama (tanggal 1-31) dari kode versi lama
+    if (tanggalTerakhir > 0 && tanggalTerakhir < 1000) {   
         if (tanggalTerakhir == timeinfo.tm_mday) {
-            tanggalTerakhir = hariIni;                      // hari yang sama: ganti format tanpa reset kuota
+            tanggalTerakhir = hariIni;                     
             preferences.putInt("tgl_akhir", tanggalTerakhir);
         }
     }
@@ -498,7 +498,7 @@ float batasiDurasiKuota(float durasi, unsigned long terpakaiMs, unsigned long ba
 void hitungParameterPompa(float x, float &S, int &pwm, unsigned long &jedaMs, unsigned long &batasMs) {
     // 1. Kecepatan pompa & PWM
     S = (x / 10.0) * 100.0;
-    if (S < 30.0)  S = 30.0;    // Batas bawah 30% berlaku untuk semua nilai buffer
+    if (S < 30.0)  S = 30.0;    
     if (S > 100.0) S = 100.0;
     pwm = (int)((S / 100.0) * 255.0);
 
@@ -779,11 +779,11 @@ void pulihkanMasaTenang() {
 void sinkronkanMasaTenang() {
     if (!masaTenangPerluSinkron) return;
     time_t now = time(nullptr);
-    if (now < 1700000000) return;   // jam belum tersinkron
+    if (now < 1700000000) return;   
     masaTenangPerluSinkron = false;
     long sisaDetik = (long)masaTenangBerakhirEpoch - (long)now;
     if (sisaDetik <= 0) {
-        waitingStabilization = false;                // sudah lewat saat alat mati: akhiri tanpa notifikasi
+        waitingStabilization = false;                
         preferences.putUInt("tenang_akhir", 0);
     } else {
         unsigned long sisaMs = (unsigned long)sisaDetik * 1000UL;
