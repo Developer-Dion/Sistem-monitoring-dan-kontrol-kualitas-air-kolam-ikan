@@ -933,7 +933,8 @@ void handleSensorTurbidity() {
             }
             lastNtuRaw = ntuBaru;   // simpan nilai terakhir untuk rate limiter
 
-            lastRawNTU = ntuBaru;
+            lastRawNTU = ntuMentah;             
+            hitungLabelFuzzyTurbidity(lastRawNTU); 
 
             // --- Deteksi lonjakan (outlier) ---
             bool isSpike = false;
@@ -1352,7 +1353,7 @@ void handleTelegramBot() {
                             String(solenoidState ? "ON 🚰" : "OFF 🛑") + "\n\n";
                         } 
                         else if (currentMode == MODE_MUJAIR) {
-                            statusMsg += "🌊 NTU: " + String(lastNTU, 1) + " (" + kondisiTurbiditas + ")\n";
+                            statusMsg += "🌊 NTU: " + String(lastRawNTU, 1) + " (" + kondisiTurbiditas + ")" + (turbDataValid ? "" : " ⚠") + "\n";
                             statusMsg += "🌀 Filter: " + String(pompaFiltON ? "ON 🌀" : "OFF 🛑") + "\n\n";
                         }
                         statusMsg += "⚙️ Sistem: " + String(safeModeActive ? "TERKUNCI SEMENTARA 🚨" : (autoMode ? "OTOMATIS ✅" : "MANUAL ⚙️")) + "\n";
