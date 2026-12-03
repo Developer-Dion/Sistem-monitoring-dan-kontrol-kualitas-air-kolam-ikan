@@ -843,17 +843,17 @@ float mapFloat(float x, float in_min, float in_max, float out_min, float out_max
 float voltageToNTU(float v) {
   float ntu;
   // Mapping voltage ke NTU (0-1000 NTU range)
-  if (v <= 0.6) {
-    ntu = mapFloat(v, 0.0, 0.6, 1000.0, 500.0);
+  if (v <= 0.8) {
+    ntu = mapFloat(v, 0.0, 0.8, 1000.0, 500.0);
   }
-  else if (v > 0.6 && v <= 1.0) {
-    ntu = mapFloat(v, 0.6, 1.0, 500.0, 100.0);
+  else if (v > 0.8 && v <= 1.2) {
+    ntu = mapFloat(v, 0.8, 1.2, 500.0, 100.0);
   }
-  else if (v > 1.0 && v <= 1.4) {
-    ntu = mapFloat(v, 1.0, 1.4, 100.0, 50.0);
+  else if (v > 1.2 && v <= 1.5) {
+    ntu = mapFloat(v, 1.2, 1.5, 100.0, 50.0);
   }
-  else if (v > 1.4 && v <= 1.8) {
-    ntu = mapFloat(v, 1.4, 1.8, 50.0, 10.0);
+  else if (v > 1.5 && v <= 1.8) {
+    ntu = mapFloat(v, 1.5, 1.8, 50.0, 10.0);
   }
   else if (v > 1.8 && v <= 2.0) {
     ntu = mapFloat(v, 1.8, 2.0, 10.0, 1.0);
@@ -1376,7 +1376,7 @@ void handleTelegramBot() {
                     else if (text.startsWith("/kalibrasi ")) {
                         String valStr = text.substring(11);
                         float newOffset = valStr.toFloat();
-                        if (newOffset < -2.0 || newOffset > 2.0) {
+                        if (newOffset < -10.0 || newOffset > 10.0) {
                             sendTelegram("❌ ERROR: nilai kalibrasi ditolak.\nBatas maksimum adalah ±2.0.");
                         } else {
                             offset_pH = newOffset;
