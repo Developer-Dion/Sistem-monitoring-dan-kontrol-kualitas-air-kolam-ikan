@@ -151,9 +151,9 @@ int tanggalTerakhir = 0;
 // =====================================================
 
 // Variabel Failsafe & Kalibrasi pH
-float VOLT_PH4  = 2.655;
-float VOLT_PH7  = 2.338;
-float VOLT_PH9  = 2.130;
+float VOLT_PH4  = 2.735;
+float VOLT_PH7  = 2.525;
+float VOLT_PH9  = 2.330;
 float offset_pH = 0.0;
 float phValue   = 7.0;
 
