@@ -202,6 +202,9 @@ unsigned long pumpDuration = 0;
 const unsigned long MANUAL_FAILSAFE_MS = 30000;
 
 bool waitingStabilization = false;
+const int PH_CONFIRM_SAMPLES = 5;           // Jumlah hasil pembacaan pH berturut-turut sebelum pompa pH boleh menyala (~2 detik per hasil)
+float phKonfirmasi[PH_CONFIRM_SAMPLES];
+int phKonfirmasiCount = 0;
 unsigned long jedaStabilisasiAktif = 3600000; // Jeda yang dipakai fase stabilisasi saat ini
 unsigned long stabilizationStart = 0;
 bool masaTenangPerluSinkron = false;       // true = sisa masa tenang setelah restart menunggu jam NTP
@@ -610,6 +613,7 @@ void handleSensorPH() {
 
                     if (fabs(phValue - lastPhValue) > 1.5) {
                         phFailCount++;
+                        phKonfirmasiCount = 0;   // lonjakan membatalkan konfirmasi
                         if (phFailCount >= 5) { // 5 kali lonjakan berturut-turut
                             if (!safeModeActive) {
                                 safeModeActive = true;
@@ -975,7 +979,6 @@ void handleSensorTurbidity() {
             if (turbDataValid) {
                 lastNTU = ntuBaru;          // Nilai yang sudah dihaluskan (dipakai untuk keputusan)
                 lastValidNTU = ntuBaru;     // Pembanding deteksi lonjakan berikutnya (juga nilai terhaluskan)
-                hitungLabelFuzzyTurbidity(lastNTU);
                 isTurbDataReady = true;
             } else {
                 // Sedang dalam masa jeda – periksa apakah jeda sudah lewat
@@ -984,7 +987,6 @@ void handleSensorTurbidity() {
                     turbDataValid = true;
                     lastNTU = ntuBaru;
                     lastValidNTU = ntuBaru;
-                    hitungLabelFuzzyTurbidity(lastNTU);
                     isTurbDataReady = true;
                     // Kirim notifikasi hanya sekali
                     if (!turbRecoveryNotified && !inSensorGrace) {
@@ -1343,7 +1345,7 @@ void handleTelegramBot() {
                         String statusMsg = "📊 DASHBOARD SISTEM\n";
                         statusMsg += "🐟 Mode: " + String(currentModeName) + "\n";
                         statusMsg += "📦 Volume Kolam: " + String(volumeKolam, 1) + " Liter\n\n";
-                        statusMsg += "🧪 pH: " + String(phValue, 2) + "\n";
+                        statusMsg += "🧪 pH: " + String(phValue, 2) + (safeModeActive ? " ⚠" : "") + "\n";
                         if (currentMode == MODE_NILA) {
                             statusMsg += "🌡️ Suhu: " + String(suhuAir, 2) + " °C (" + getIndikatorSuhu() + ")\n";
                             statusMsg += "Tindakan: " + String(getSaranSuhu()) + "\n\n";
@@ -1695,6 +1697,7 @@ void loop() {
         }
     }
 
+   if (!(autoMode && !safeModeActive && !inSensorGrace)) phKonfirmasiCount = 0;
    if (autoMode && !safeModeActive && !inSensorGrace) {
         if (isTurbDataReady) {
             isTurbDataReady = false;
@@ -1744,16 +1747,28 @@ void loop() {
             bool pompaMenyala = (pumpUpActive || pumpDownActive);
             if (bootSelesai && !pompaMenyala) {
                 if (waitingStabilization) {
+                    phKonfirmasiCount = 0;
                     if (millis() - stabilizationStart >= jedaStabilisasiAktif) {
                         waitingStabilization = false;
                         preferences.putUInt("tenang_akhir", 0);   // masa tenang selesai, hapus dari NVS
                         sendTelegram("✅ Stabilisasi pH selesai.");
                     }
                 }
-                else if (millis() - lastFuzzyEvalTime > 3000) {
-                    prosesFuzzyPH(phValue);
-                    lastFuzzyEvalTime = millis();
+                else if (phValue >= pH_Ideal_B && phValue <= pH_Ideal_C) {
+                    phKonfirmasiCount = 0;   // pH ideal, tidak perlu dosis
                 }
+                else {
+                    // Pompa pH baru boleh menyala setelah PH_CONFIRM_SAMPLES hasil pembacaan berturut-turut di luar rentang ideal
+                    phKonfirmasi[phKonfirmasiCount++] = phValue;
+                    if (phKonfirmasiCount >= PH_CONFIRM_SAMPLES) {
+                        phKonfirmasiCount = 0;
+                        float total = 0;
+                        for (int i = 0; i < PH_CONFIRM_SAMPLES; i++) total += phKonfirmasi[i];
+                        prosesFuzzyPH(total / PH_CONFIRM_SAMPLES);
+                    }
+                }
+            } else {
+                phKonfirmasiCount = 0;
             }
         }
     }
